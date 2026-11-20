@@ -14,6 +14,7 @@ export type PageId =
   | "adoption"
   | "genie"
   | "ai"
+  | "apps"
   | "recommendations"
   | "dqm";
 
@@ -1413,4 +1414,79 @@ export interface GenieAskMeta {
   // "unavailable" = Genie not configured in live; "error" = Genie call failed.
   source?: "genie" | "synthetic" | "unavailable" | "error";
   caveat?: string;
+}
+
+// --- Apps cost, end to end (GET /api/apps-cost, /api/apps-cost/{app_id}) ----
+
+export interface AppCostRow {
+  app_id: string;
+  app_name: string;
+  workspace: string;
+  total_list_usd: number;
+  own_list_usd: number;
+  sql_list_usd: number;
+  other_list_usd: number;
+  /** Last 7 complete days vs the 7 before, null when there was no prior spend. */
+  trend_pct: number | null;
+}
+
+export interface AppCostDay {
+  day: string;
+  own_list_usd: number;
+  sql_list_usd: number;
+  other_list_usd: number;
+  total_list_usd: number;
+}
+
+export interface AppsCost {
+  window: { days: number; from: string | null; to: string | null };
+  summary: {
+    total_list_usd: number;
+    own_list_usd: number;
+    sql_list_usd: number;
+    other_list_usd: number;
+    app_count: number;
+    workspace_count: number;
+    trend_pct: number | null;
+  };
+  daily: AppCostDay[];
+  apps: AppCostRow[];
+  apps_total: number;
+  apps_shown: number;
+  caveats: string[];
+}
+
+export interface AppWarehouseCost {
+  warehouse_id: string;
+  warehouse_name: string;
+  list_usd: number;
+  dbus: number;
+  queries: number;
+  exec_hours: number;
+}
+
+export interface AppProductCost {
+  product: string;
+  label: string;
+  list_usd: number;
+  dbus: number;
+}
+
+export interface AppDetail {
+  app_id: string;
+  app_name: string;
+  workspace: string;
+  window: { days: number };
+  summary: {
+    total_list_usd: number;
+    own_list_usd: number;
+    own_dbus: number;
+    sql_list_usd: number;
+    sql_dbus_allocated: number;
+    other_list_usd: number;
+  };
+  warehouses: AppWarehouseCost[];
+  products: AppProductCost[];
+  daily: AppCostDay[];
+  caveats: string[];
 }

@@ -26,7 +26,7 @@ from typing import Any
 from data import ai_cost, genie_cost, recommender
 
 # Endpoints that read real data in live mode. Grows as we wire more.
-WIRED = {"genie-cost", "ai-cost", "cost-drivers", "workspaces", "overview", "dqm", "classification",
+WIRED = {"genie-cost", "ai-cost", "apps-cost", "cost-drivers", "workspaces", "overview", "dqm", "classification",
          "adoption", "queries", "tables", "access-principals", "access-grants", "access-risks",
          "recommendations", "warehouses", "clusters", "jobs"}
 
@@ -2939,5 +2939,280 @@ def exec_summary_live(warehouse_id: str, overview: dict[str, Any]) -> dict[str, 
     from data import exec_summary
     generate = _rewrite_generator(warehouse_id)  # None when ai_narration off / no endpoint
     return exec_summary.generate_narrative(overview, generate=generate)
+
+
+# ---------------------------------------------------------------------------
+# Apps $ — what each Databricks App costs end to end (method in data/apps_cost.py).
+# Own compute = billing APPS rows keyed by usage_metadata.app_id (the app's SP
+# client ID). SQL warehouses = query.history rows the SP ran, each warehouse-day
+# bill split by the SP's share of execution time that day. Other usage = billing
+# rows whose identity_metadata.run_as is that SP (SQL excluded, allocated above).
+# The estate statements are account-wide, so they go through the persistent
+# payload cache (app.py); each drill-down is cached per app.
+# ---------------------------------------------------------------------------
+_APPS_IDS_SQL = """
+  SELECT DISTINCT usage_metadata.app_id AS app_id FROM system.billing.usage
+  WHERE billing_origin_product = 'APPS'
+    AND usage_date >= date_sub(current_date(), 30) AND usage_date < current_date()
+"""
+
+_APPS_OWN_SQL = """
+SELECT
+  CASE WHEN GROUPING(u.usage_metadata.app_id) = 0 THEN 'app' ELSE 'day' END AS grain,
+  u.usage_metadata.app_id AS app_id,
+  CASE WHEN GROUPING(u.usage_date) = 0 THEN CAST(u.usage_date AS STRING) END AS day,
+  ANY_VALUE(u.usage_metadata.app_name) AS app_name,
+  ANY_VALUE(CAST(u.workspace_id AS STRING)) AS workspace_id,
+  SUM(u.usage_quantity) AS dbus,
+  SUM(u.usage_quantity * lp.pricing.effective_list.default) AS usd,
+  SUM(CASE WHEN u.usage_date >= date_sub(current_date(), 7) THEN u.usage_quantity * lp.pricing.effective_list.default ELSE 0 END) AS usd_last7,
+  SUM(CASE WHEN u.usage_date >= date_sub(current_date(), 14) AND u.usage_date < date_sub(current_date(), 7) THEN u.usage_quantity * lp.pricing.effective_list.default ELSE 0 END) AS usd_prev7
+FROM system.billing.usage u
+LEFT JOIN system.billing.list_prices lp
+  ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+ AND u.usage_start_time >= lp.price_start_time
+ AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+WHERE u.billing_origin_product = 'APPS'
+  AND u.usage_date >= date_sub(current_date(), 30) AND u.usage_date < current_date()
+GROUP BY GROUPING SETS ((u.usage_metadata.app_id), (u.usage_date))
+"""
+
+_APPS_SQL_SQL = """
+WITH app_ids AS (""" + _APPS_IDS_SQL + """),
+app_q AS (
+  SELECT CAST(q.workspace_id AS STRING) AS ws, q.compute.warehouse_id AS wh, q.executed_by AS app_id,
+         to_date(q.start_time) AS d, SUM(COALESCE(q.execution_duration_ms, 0)) AS app_ms
+  FROM system.query.history q JOIN app_ids a ON q.executed_by = a.app_id
+  WHERE q.start_time >= date_sub(current_date(), 30) AND q.start_time < current_date()
+    AND q.compute.warehouse_id IS NOT NULL
+  GROUP BY 1, 2, 3, 4
+),
+app_wh_days AS (SELECT DISTINCT ws, wh, d FROM app_q),
+wh_total AS (
+  SELECT CAST(q.workspace_id AS STRING) AS ws, q.compute.warehouse_id AS wh, to_date(q.start_time) AS d,
+         SUM(COALESCE(q.execution_duration_ms, 0)) AS all_ms
+  FROM system.query.history q
+  JOIN app_wh_days k ON CAST(q.workspace_id AS STRING) = k.ws AND q.compute.warehouse_id = k.wh AND to_date(q.start_time) = k.d
+  WHERE q.start_time >= date_sub(current_date(), 30) AND q.start_time < current_date()
+  GROUP BY 1, 2, 3
+),
+bill AS (
+  SELECT CAST(u.workspace_id AS STRING) AS ws, u.usage_metadata.warehouse_id AS wh, u.usage_date AS d,
+         SUM(u.usage_quantity) AS dbus, SUM(u.usage_quantity * lp.pricing.effective_list.default) AS list_usd
+  FROM system.billing.usage u
+  LEFT JOIN system.billing.list_prices lp ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+    AND u.usage_start_time >= lp.price_start_time AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+  JOIN app_wh_days k ON CAST(u.workspace_id AS STRING) = k.ws AND u.usage_metadata.warehouse_id = k.wh AND u.usage_date = k.d
+  WHERE u.billing_origin_product = 'SQL' AND u.usage_date >= date_sub(current_date(), 30) AND u.usage_date < current_date()
+  GROUP BY 1, 2, 3
+),
+alloc AS (
+  SELECT a.app_id, a.d, b.dbus * a.app_ms / t.all_ms AS dbus_alloc, b.list_usd * a.app_ms / t.all_ms AS usd_alloc
+  FROM app_q a
+  JOIN wh_total t ON a.ws = t.ws AND a.wh = t.wh AND a.d = t.d
+  JOIN bill b ON a.ws = b.ws AND a.wh = b.wh AND a.d = b.d
+  WHERE t.all_ms > 0
+)
+SELECT
+  CASE WHEN GROUPING(app_id) = 0 THEN 'app' ELSE 'day' END AS grain,
+  app_id,
+  CASE WHEN GROUPING(d) = 0 THEN CAST(d AS STRING) END AS day,
+  SUM(dbus_alloc) AS dbus,
+  SUM(usd_alloc) AS usd,
+  SUM(CASE WHEN d >= date_sub(current_date(), 7) THEN usd_alloc ELSE 0 END) AS usd_last7,
+  SUM(CASE WHEN d >= date_sub(current_date(), 14) AND d < date_sub(current_date(), 7) THEN usd_alloc ELSE 0 END) AS usd_prev7
+FROM alloc
+GROUP BY GROUPING SETS ((app_id), (d))
+"""
+
+_APPS_OTHER_SQL = """
+WITH app_ids AS (""" + _APPS_IDS_SQL + """)
+SELECT
+  CASE WHEN GROUPING(u.identity_metadata.run_as) = 0 THEN 'app' ELSE 'day' END AS grain,
+  u.identity_metadata.run_as AS app_id,
+  CASE WHEN GROUPING(u.usage_date) = 0 THEN CAST(u.usage_date AS STRING) END AS day,
+  SUM(u.usage_quantity) AS dbus,
+  SUM(u.usage_quantity * lp.pricing.effective_list.default) AS usd,
+  SUM(CASE WHEN u.usage_date >= date_sub(current_date(), 7) THEN u.usage_quantity * lp.pricing.effective_list.default ELSE 0 END) AS usd_last7,
+  SUM(CASE WHEN u.usage_date >= date_sub(current_date(), 14) AND u.usage_date < date_sub(current_date(), 7) THEN u.usage_quantity * lp.pricing.effective_list.default ELSE 0 END) AS usd_prev7
+FROM system.billing.usage u
+JOIN app_ids a ON u.identity_metadata.run_as = a.app_id
+LEFT JOIN system.billing.list_prices lp
+  ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+ AND u.usage_start_time >= lp.price_start_time
+ AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+WHERE u.billing_origin_product NOT IN ('APPS', 'SQL')
+  AND u.usage_date >= date_sub(current_date(), 30) AND u.usage_date < current_date()
+GROUP BY GROUPING SETS ((u.identity_metadata.run_as), (u.usage_date))
+"""
+
+# Drill-down (one app, id substituted after validation). Same logic as the estate
+# statements, filtered to this app so only its own warehouse-days are scanned.
+_APP_DETAIL_OWN_SQL = """
+SELECT CAST(u.usage_date AS STRING) AS day,
+  ANY_VALUE(u.usage_metadata.app_name) AS app_name,
+  ANY_VALUE(CAST(u.workspace_id AS STRING)) AS workspace_id,
+  SUM(u.usage_quantity) AS dbus,
+  SUM(u.usage_quantity * lp.pricing.effective_list.default) AS usd
+FROM system.billing.usage u
+LEFT JOIN system.billing.list_prices lp
+  ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+ AND u.usage_start_time >= lp.price_start_time
+ AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+WHERE u.billing_origin_product = 'APPS' AND u.usage_metadata.app_id = '__APP__'
+  AND u.usage_date >= date_sub(current_date(), 30) AND u.usage_date < current_date()
+GROUP BY 1
+"""
+
+_APP_DETAIL_SQL_SQL = """
+WITH app_q AS (
+  SELECT CAST(q.workspace_id AS STRING) AS ws, q.compute.warehouse_id AS wh, to_date(q.start_time) AS d,
+         COUNT(*) AS app_queries, SUM(COALESCE(q.execution_duration_ms, 0)) AS app_ms
+  FROM system.query.history q
+  WHERE q.executed_by = '__APP__'
+    AND q.start_time >= date_sub(current_date(), 30) AND q.start_time < current_date()
+    AND q.compute.warehouse_id IS NOT NULL
+  GROUP BY 1, 2, 3
+),
+k AS (SELECT DISTINCT ws, wh, d FROM app_q),
+wh_total AS (
+  SELECT CAST(q.workspace_id AS STRING) AS ws, q.compute.warehouse_id AS wh, to_date(q.start_time) AS d,
+         SUM(COALESCE(q.execution_duration_ms, 0)) AS all_ms
+  FROM system.query.history q
+  JOIN k ON CAST(q.workspace_id AS STRING) = k.ws AND q.compute.warehouse_id = k.wh AND to_date(q.start_time) = k.d
+  WHERE q.start_time >= date_sub(current_date(), 30) AND q.start_time < current_date()
+  GROUP BY 1, 2, 3
+),
+bill AS (
+  SELECT CAST(u.workspace_id AS STRING) AS ws, u.usage_metadata.warehouse_id AS wh, u.usage_date AS d,
+         SUM(u.usage_quantity) AS dbus, SUM(u.usage_quantity * lp.pricing.effective_list.default) AS list_usd
+  FROM system.billing.usage u
+  LEFT JOIN system.billing.list_prices lp ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+    AND u.usage_start_time >= lp.price_start_time AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+  JOIN k ON CAST(u.workspace_id AS STRING) = k.ws AND u.usage_metadata.warehouse_id = k.wh AND u.usage_date = k.d
+  WHERE u.billing_origin_product = 'SQL' AND u.usage_date >= date_sub(current_date(), 30) AND u.usage_date < current_date()
+  GROUP BY 1, 2, 3
+)
+SELECT a.wh AS warehouse_id, CAST(a.d AS STRING) AS day, a.app_queries, a.app_ms, t.all_ms,
+       b.dbus * a.app_ms / t.all_ms AS dbus_alloc, b.list_usd * a.app_ms / t.all_ms AS usd_alloc
+FROM app_q a
+JOIN wh_total t ON a.ws = t.ws AND a.wh = t.wh AND a.d = t.d
+JOIN bill b ON a.ws = b.ws AND a.wh = b.wh AND a.d = b.d
+WHERE t.all_ms > 0
+"""
+
+_APP_DETAIL_OTHER_SQL = """
+SELECT u.billing_origin_product AS product, CAST(u.usage_date AS STRING) AS day,
+  SUM(u.usage_quantity) AS dbus,
+  SUM(u.usage_quantity * lp.pricing.effective_list.default) AS usd
+FROM system.billing.usage u
+LEFT JOIN system.billing.list_prices lp
+  ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+ AND u.usage_start_time >= lp.price_start_time
+ AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+WHERE u.identity_metadata.run_as = '__APP__'
+  AND u.billing_origin_product NOT IN ('APPS', 'SQL')
+  AND u.usage_date >= date_sub(current_date(), 30) AND u.usage_date < current_date()
+GROUP BY 1, 2
+"""
+
+
+def apps_cost_live(warehouse_id: str) -> dict[str, Any]:
+    """Estate Apps $ payload (list price, last 30 complete days). The three
+    statements run concurrently; any read failure raises LiveError (fail-closed)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from data import apps_cost
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_own = ex.submit(_run, warehouse_id, _APPS_OWN_SQL, "system.billing.usage (Apps own compute)")
+        f_sql = ex.submit(_run, warehouse_id, _APPS_SQL_SQL, "system.query.history (Apps SQL warehouses)")
+        f_oth = ex.submit(_run, warehouse_id, _APPS_OTHER_SQL, "system.billing.usage (Apps service-principal usage)")
+        own_raw, sql_raw, oth_raw = f_own.result(), f_sql.result(), f_oth.result()
+    ws_names = _workspace_names(warehouse_id)
+
+    days: dict[str, dict[str, float]] = {}
+
+    def _day(r: dict[str, Any]) -> dict[str, float] | None:
+        if str(r.get("grain")) != "day" or not r.get("day"):
+            return None
+        return days.setdefault(str(r["day"]), {"own_usd": 0.0, "sql_usd": 0.0, "other_usd": 0.0})
+
+    def _apps(raw: list[dict[str, Any]], day_key: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for r in raw:
+            d = _day(r)
+            if d is not None:
+                d[day_key] += _f(r.get("usd"))
+                continue
+            if r.get("app_id"):
+                out.append(r)
+        return out
+
+    own_apps = _apps(own_raw, "own_usd")
+    sql_apps = _apps(sql_raw, "sql_usd")
+    oth_apps = _apps(oth_raw, "other_usd")
+
+    own = [{
+        "app_id": str(r["app_id"]),
+        "app_name": str(r.get("app_name") or ""),
+        "workspace": ws_names.get(str(r.get("workspace_id") or ""), str(r.get("workspace_id") or "")),
+        "dbus": _f(r.get("dbus")), "usd": _f(r.get("usd")),
+        "last7_usd": _f(r.get("usd_last7")), "prior7_usd": _f(r.get("usd_prev7")),
+    } for r in own_apps]
+    sql = [{
+        "app_id": str(r["app_id"]), "dbus": _f(r.get("dbus")), "usd": _f(r.get("usd")),
+        "last7_usd": _f(r.get("usd_last7")), "prior7_usd": _f(r.get("usd_prev7")),
+    } for r in sql_apps]
+    oth = [{
+        "app_id": str(r["app_id"]), "usd": _f(r.get("usd")),
+        "last7_usd": _f(r.get("usd_last7")), "prior7_usd": _f(r.get("usd_prev7")),
+    } for r in oth_apps]
+    day_rows = [{"day": d, **v} for d, v in days.items()]
+    if not own and not sql and not oth:
+        # Nothing billed to any app in the window: an honest empty payload.
+        return apps_cost.assemble_list([], [], [], [])
+    return apps_cost.assemble_list(own, sql, oth, day_rows)
+
+
+def app_detail_live(warehouse_id: str, app_id: str) -> dict[str, Any] | None:
+    """One app's end-to-end cost (drill-down). None when the id is not valid or
+    the app has no APPS billing in the window (the endpoint returns 404)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from data import apps_cost
+
+    if not apps_cost.is_app_id(app_id):
+        return None
+    own_sql = _APP_DETAIL_OWN_SQL.replace("__APP__", app_id)
+    sql_sql = _APP_DETAIL_SQL_SQL.replace("__APP__", app_id)
+    oth_sql = _APP_DETAIL_OTHER_SQL.replace("__APP__", app_id)
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f_own = ex.submit(_run, warehouse_id, own_sql, "system.billing.usage (App compute)")
+        f_sql = ex.submit(_run, warehouse_id, sql_sql, "system.query.history (App SQL warehouses)")
+        f_oth = ex.submit(_run, warehouse_id, oth_sql, "system.billing.usage (App service-principal usage)")
+        own_rows, sql_rows, oth_rows = f_own.result(), f_sql.result(), f_oth.result()
+    if not own_rows:
+        return None
+    ws_names = _workspace_names(warehouse_id)
+    wh_names = _warehouse_names(warehouse_id)
+    first = own_rows[0]
+    ws_id = str(first.get("workspace_id") or "")
+    return apps_cost.assemble_detail(
+        app_id,
+        str(first.get("app_name") or ""),
+        ws_names.get(ws_id, ws_id),
+        [{"day": str(r["day"]), "dbus": _f(r.get("dbus")), "usd": _f(r.get("usd"))} for r in own_rows],
+        [{
+            "warehouse_id": str(r.get("warehouse_id") or ""),
+            "warehouse_name": wh_names.get(str(r.get("warehouse_id") or ""), str(r.get("warehouse_id") or "")),
+            "day": str(r["day"]),
+            "queries": _f(r.get("app_queries")),
+            "exec_hours": _f(r.get("app_ms")) / 3_600_000.0,
+            "usd": _f(r.get("usd_alloc")),
+            "dbus": _f(r.get("dbus_alloc")),
+        } for r in sql_rows],
+        [{"product": str(r.get("product") or ""), "day": str(r["day"]),
+          "dbus": _f(r.get("dbus")), "usd": _f(r.get("usd"))} for r in oth_rows],
+        product_label=_plabel,
+    )
 
 

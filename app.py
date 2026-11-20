@@ -301,6 +301,8 @@ def _self_provision() -> None:
                         or cl.clusters_live(WAREHOUSE_ID, 30))),
             ("governance", lambda: _gold_or_compute(
                 "governance", lambda: _live.governance_live(WAREHOUSE_ID, INGEST_SCHEMA))),
+            ("apps-cost", lambda: _gold_or_compute(
+                "apps-cost", lambda: _live.apps_cost_live(WAREHOUSE_ID))),
             ("pipelines", lambda: _gold_or_compute(
                 "pipelines", lambda: __import__("data.pipelines", fromlist=["pipelines_live"]).pipelines_live(WAREHOUSE_ID))),
         )
@@ -2261,6 +2263,48 @@ def get_ai_cost(workspace: str = Query("all")) -> dict[str, Any]:
         return _fresh_caveats(_wrap(_attach_platform_total_payload(payload), live_source=True), ai_cost.caveats())
     payload = _attach_platform_total_payload(ai_cost.get_ai_cost(workspace))
     return _fresh_caveats(_wrap(payload), ai_cost.caveats())
+
+
+@app.get("/api/apps-cost")
+def get_apps_cost() -> dict[str, Any]:
+    """What each Databricks App costs end to end, last 30 complete days, list
+    price: own compute (billing APPS rows) + SQL warehouse queries its service
+    principal ran (warehouse bill split by share of query time, an estimate) +
+    other usage billed to that service principal. Estate-wide; the drill-down is
+    /api/apps-cost/{app_id}. Live reads are account-wide, so they go through the
+    persistent payload cache (fail-closed 503 on a read error, never demo data)."""
+    from data import apps_cost
+
+    if USE_LIVE:
+        env = _cached_or_live("apps-cost", lambda: __import__("data.live", fromlist=["apps_cost_live"]).apps_cost_live(WAREHOUSE_ID))
+        return _fresh_caveats(env, apps_cost.caveats())
+    return _fresh_caveats(_wrap(apps_cost.get_apps_cost()), apps_cost.caveats())
+
+
+@app.get("/api/apps-cost/{app_id}")
+def get_app_cost_detail(app_id: str) -> dict[str, Any]:
+    """One app's cost breakdown (own compute, SQL warehouses by share of query
+    time, other service-principal usage by product) and its daily trend. Cached
+    per app. 404 when the id is not an app with billing in the window."""
+    from data import apps_cost
+
+    if not apps_cost.is_app_id(app_id):
+        raise HTTPException(status_code=404, detail="not an app id")
+    if USE_LIVE:
+        from data import live
+
+        try:
+            payload = _live_payload_cached(
+                f"apps-detail:{app_id}", lambda: live.app_detail_live(WAREHOUSE_ID, app_id))
+        except live.LiveError as e:
+            raise HTTPException(status_code=503, detail=f"live read failed — {e.source}: {e.detail}")
+        if payload is None:
+            raise HTTPException(status_code=404, detail="no app billing in the last 30 days for this id")
+        return _fresh_caveats(_wrap(payload, live_source=True), apps_cost.caveats())
+    payload = apps_cost.get_app_detail(app_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="no app billing in the last 30 days for this id")
+    return _fresh_caveats(_wrap(payload), apps_cost.caveats())
 
 
 @app.get("/api/classification")

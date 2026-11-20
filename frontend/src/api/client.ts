@@ -15,6 +15,8 @@ import type {
   Envelope,
   GenieCost,
   AiCost,
+  AppsCost,
+  AppDetail,
   Adoption,
   Classification,
   Grant,
@@ -350,6 +352,16 @@ export function fetchAiCost(
   params: { workspace?: string } = {},
 ): Promise<Envelope<AiCost>> {
   return getEnvelope<AiCost>(`/ai-cost${qs(params)}`);
+}
+
+// --- Apps cost, end to end (always on) -------------------------------------
+
+export function fetchAppsCost(): Promise<Envelope<AppsCost>> {
+  return getEnvelope<AppsCost>("/apps-cost");
+}
+
+export function fetchAppDetail(appId: string): Promise<Envelope<AppDetail>> {
+  return getEnvelope<AppDetail>(`/apps-cost/${encodeURIComponent(appId)}`);
 }
 
 // --- Adoption & Value (always on) ------------------------------------------

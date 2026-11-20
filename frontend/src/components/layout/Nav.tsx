@@ -19,6 +19,7 @@ const BASE_TABS: { id: PageId; label: string }[] = [
 ];
 const GENIE_TAB: { id: PageId; label: string } = { id: "genie", label: "Genie $" };
 const AI_TAB: { id: PageId; label: string } = { id: "ai", label: "AI $" };
+const APPS_TAB: { id: PageId; label: string } = { id: "apps", label: "Apps $" };
 const DQM_TAB: { id: PageId; label: string } = { id: "dqm", label: "Data Quality" };
 const RECS_TAB: { id: PageId; label: string } = { id: "recommendations", label: "Recommendations" };
 
@@ -92,7 +93,7 @@ export function Nav({
   const { activePage, setActivePage } = useAppStore();
   const customer = useAppStore((s) => s.customer);
   const features = useFeatures();
-  const tabs = [...BASE_TABS, GENIE_TAB, AI_TAB, ...(features.dqm ? [DQM_TAB] : []), RECS_TAB];
+  const tabs = [...BASE_TABS, GENIE_TAB, AI_TAB, APPS_TAB, ...(features.dqm ? [DQM_TAB] : []), RECS_TAB];
   // Subtitle: the tagline, plus the configured customer name (FINOPS_CUSTOMER_NAME)
   // once /api/config resolves. Blank customer → just the tagline (no stale name).
   const subtitle = customer

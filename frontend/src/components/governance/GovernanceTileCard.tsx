@@ -65,6 +65,7 @@ const PAGE_LABEL: Record<GovernancePageId, string> = {
   adoption: "Adoption & Value",
   genie: "Genie $",
   ai: "AI $",
+  apps: "Apps $",
   recommendations: "Recommendations",
   dqm: "Data Quality",
 };

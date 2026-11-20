@@ -21,6 +21,7 @@ const TablesPage = lazy(() => import("./pages/TablesPage").then((m) => ({ defaul
 const GovernancePage = lazy(() => import("./pages/GovernancePage").then((m) => ({ default: m.GovernancePage })));
 const RecommendationsPage = lazy(() => import("./pages/RecommendationsPage").then((m) => ({ default: m.RecommendationsPage })));
 const AdoptionPage = lazy(() => import("./pages/AdoptionPage").then((m) => ({ default: m.AdoptionPage })));
+const AppsPage = lazy(() => import("./pages/AppsPage").then((m) => ({ default: m.AppsPage })));
 const GeniePage = lazy(() => import("./pages/GeniePage").then((m) => ({ default: m.GeniePage })));
 const AiPage = lazy(() => import("./pages/AiPage").then((m) => ({ default: m.AiPage })));
 const DqmPage = lazy(() => import("./pages/DqmPage").then((m) => ({ default: m.DqmPage })));
@@ -82,6 +83,7 @@ function App() {
           {activePage === "adoption" && <AdoptionPage />}
           {activePage === "genie" && <GeniePage />}
           {activePage === "ai" && <AiPage />}
+          {activePage === "apps" && <AppsPage />}
           {activePage === "recommendations" && <RecommendationsPage />}
           {activePage === "dqm" && features.dqm && <DqmPage />}
         </Suspense>
