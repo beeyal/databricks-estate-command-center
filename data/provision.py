@@ -66,7 +66,8 @@ SELECT
   u.identity_metadata.run_as   AS run_as,
   u.usage_metadata.cluster_id  AS cluster_id,
   u.usage_metadata.warehouse_id AS warehouse_id_meta,
-  u.usage_metadata.job_id      AS job_id
+  u.usage_metadata.job_id      AS job_id,
+  u.custom_tags                AS custom_tags
 FROM system.billing.usage u
 LEFT JOIN system.billing.list_prices lp
   ON u.sku_name = lp.sku_name
@@ -93,6 +94,24 @@ SELECT
 FROM system.lakeflow.job_run_timeline j
 LEFT JOIN system.access.workspaces_latest ws ON j.workspace_id = ws.workspace_id""",
     }
+
+
+def _tag_dimensions_yaml() -> str:
+    """One cost dimension per FINOPS_COST_TAG_KEYS key (same keys as the Overview
+    "By tag" lens), so Genie can answer "spend by <tag>" from the governed view.
+    Dimension name = tag_<key, lower-cased, non-alphanumerics → _>."""
+    import re as _re
+
+    from data.lenses import cost_tag_keys, NOT_TAGGED
+    out = ""
+    for k in cost_tag_keys():
+        slug = "tag_" + _re.sub(r"[^a-z0-9]+", "_", k.lower()).strip("_")
+        lit = k.replace("'", "''")
+        out += (f"    - name: {slug}\n"
+                f"      expr: COALESCE(NULLIF(element_at(custom_tags, '{lit}'), ''), '{NOT_TAGGED}')\n"
+                f"      comment: \"Value of the '{k}' custom tag on the compute that generated the "
+                f"spend ('{NOT_TAGGED}' if absent). Synonyms: {k}, {k} tag.\"\n")
+    return out
 
 
 def _metric_view_sqls(gold_schema: str) -> dict[str, str]:
@@ -130,7 +149,7 @@ def _metric_view_sqls(gold_schema: str) -> dict[str, str]:
     - name: run_as
       expr: run_as
       comment: "Principal (user/SP) the usage ran as, where known. Synonyms: user, owner, who, principal."
-  measures:
+{_tag_dimensions_yaml()}  measures:
     - name: spend_usd
       expr: SUM(list_cost_usd)
       comment: "Total LIST cost in USD (usage_quantity × list price). Synonyms: spend, cost, dollars, $, bill."
@@ -245,6 +264,21 @@ def build_metric_views(warehouse_id: str, gold_schema: str) -> dict[str, Any]:
             live._run(warehouse_id, sql, f"genie: metric view {fq}")
         return {"ok": True, "metric_views": sorted(mvs.keys())}
     except Exception as e:  # noqa: BLE001 — non-fatal; Ask degrades to 'not configured'
+        # Two identities provision these views: the app SP (on startup) and the
+        # admin-sync job's run-as (nightly). Whichever doesn't OWN the views can't
+        # CREATE OR REPLACE them. That's fine — if the governed views already exist
+        # (built by the other identity), reuse them rather than reporting none,
+        # which used to push an EMPTY table list into the Genie Space.
+        existing: list[str] = []
+        for fq in sorted(_metric_view_sqls(gold_schema).keys()):
+            try:
+                live._run(warehouse_id, f"DESCRIBE TABLE {fq}", f"genie: check {fq}")
+                existing.append(fq)
+            except Exception:  # noqa: BLE001
+                pass
+        if len(existing) == 3:
+            return {"ok": True, "metric_views": existing, "reused": True,
+                    "replace_error": str(e)[:200]}
         return {"ok": False, "metric_views": [], "error": str(e)[:200]}
 
 
@@ -390,7 +424,12 @@ def ensure_genie_space(warehouse_id: str, metric_views: list[str] | None = None,
     def _sync_tables(sid: str) -> None:
         """Re-push the full canonical serialized space to a reused space, so a widened
         metric-view set / updated instructions actually reach an already-created space
-        (reuse alone would keep the old config). Best-effort."""
+        (reuse alone would keep the old config). Best-effort.
+        NEVER push an empty table list over an existing space: an empty set means
+        this run couldn't build/see the metric views (e.g. a different identity
+        owns them), not that the space should be emptied."""
+        if not metric_views:
+            return
         try:
             w.genie.update_space(space_id=sid, serialized_space=serialized,
                                  description=GENIE_DESCRIPTION)
