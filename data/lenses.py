@@ -85,7 +85,24 @@ NOT_TAGGED = "(not tagged)"
 def cost_tag_keys() -> list[str]:
     raw = os.environ.get("FINOPS_COST_TAG_KEYS", "") or ""
     keys = [k.strip() for k in raw.split(",") if k.strip()]
-    return [k for k in keys if _TAG_KEY_RE.match(k)][:6]
+    keys = list(dict.fromkeys(k for k in keys if _TAG_KEY_RE.match(k)))  # drop exact repeats
+    return keys[:6]
+
+
+def tag_dimension_names(keys: list[str]) -> dict[str, str]:
+    """Genie dimension name per tag key: tag_<key lower-cased, non-alphanumerics → _>.
+    Keys that differ only in case or punctuation (CostCentre / cost_centre) would
+    collide, which breaks the metric view, so later ones get a _2, _3… suffix."""
+    names: dict[str, str] = {}
+    used: set[str] = set()
+    for k in keys:
+        base = "tag_" + (re.sub(r"[^a-z0-9]+", "_", k.lower()).strip("_") or "key")
+        name, n = base, 2
+        while name in used:
+            name, n = f"{base}_{n}", n + 1
+        used.add(name)
+        names[k] = name
+    return names
 
 
 def _tag_sql(keys: list[str]) -> str:

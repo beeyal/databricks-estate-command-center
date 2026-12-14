@@ -99,13 +99,14 @@ LEFT JOIN system.access.workspaces_latest ws ON j.workspace_id = ws.workspace_id
 def _tag_dimensions_yaml() -> str:
     """One cost dimension per FINOPS_COST_TAG_KEYS key (same keys as the Overview
     "By tag" lens), so Genie can answer "spend by <tag>" from the governed view.
-    Dimension name = tag_<key, lower-cased, non-alphanumerics → _>."""
-    import re as _re
-
-    from data.lenses import cost_tag_keys, NOT_TAGGED
+    Dimension names come from lenses.tag_dimension_names (unique, so keys that
+    differ only in case or punctuation don't collide)."""
+    from data.lenses import cost_tag_keys, tag_dimension_names, NOT_TAGGED
+    keys = cost_tag_keys()
+    names = tag_dimension_names(keys)
     out = ""
-    for k in cost_tag_keys():
-        slug = "tag_" + _re.sub(r"[^a-z0-9]+", "_", k.lower()).strip("_")
+    for k in keys:
+        slug = names[k]
         lit = k.replace("'", "''")
         out += (f"    - name: {slug}\n"
                 f"      expr: COALESCE(NULLIF(element_at(custom_tags, '{lit}'), ''), '{NOT_TAGGED}')\n"
