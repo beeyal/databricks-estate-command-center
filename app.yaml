@@ -183,6 +183,16 @@ env:
   - name: FINOPS_WORKLOAD_RULES
     value: ""
 
+  # ── Cost by custom tag ──────────────────────────────────────────────────────
+  # Comma-separated custom-tag KEYS you put on clusters / jobs / SQL warehouses /
+  # serverless budget policies, e.g. "CostCentre,Project,Environment" (max 6;
+  # case-sensitive, exactly as tagged). Each key adds a "By <key>" card under
+  # Overview → Cost by custom tag (spend per tag value, plus "(not tagged)") and a
+  # tag_<key> dimension Genie can answer from. BLANK ⇒ no tag cards.
+  # After changing it: redeploy, re-run gold-sync once, then admin-sync once.
+  - name: FINOPS_COST_TAG_KEYS
+    value: ""
+
   # Business-unit reporting: a table you maintain mapping workspace_id → business
   # unit (+ optional owner), e.g. "main.finops_ref.workspace_bu". BLANK ⇒ the app
   # simply hides all BU columns/filters (no fake data). See

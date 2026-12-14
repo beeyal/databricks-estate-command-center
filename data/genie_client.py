@@ -173,7 +173,10 @@ def ask(question: str) -> str | None:
             if status == "COMPLETED":
                 return _extract_text(msg)
             if status in ("FAILED", "CANCELLED"):
-                logger.warning("Genie message status: %s", status)
+                # Log Genie's own reason (e.g. a permission error on the metric
+                # views) — without it the app only shows a generic message.
+                logger.warning("Genie message status: %s error=%s", status,
+                               json.dumps(msg.get("error") or {})[:400])
                 return None
         logger.warning("Genie query timed out after %.0fs", _POLL_TIMEOUT)
         return None

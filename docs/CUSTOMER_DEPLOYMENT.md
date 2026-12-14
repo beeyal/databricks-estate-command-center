@@ -287,6 +287,12 @@ GRANT SELECT ON TABLE system.lakeflow.job_run_timeline TO `<app-sp>`;
 -- including shared pay-per-token endpoints that billing attributes to the owner)
 GRANT USE SCHEMA, SELECT ON SCHEMA system.serving TO `<app-sp>`;
 
+-- Gold schema (REQUIRED for Ask Genie). The Genie Space queries the governed metric views
+-- (mv_estate_cost / mv_estate_query / mv_estate_job) in the gold schema AS the app SP.
+-- Without this, every Ask Genie question fails with "Genie couldn't answer that just now".
+GRANT USE CATALOG ON CATALOG <gold_catalog> TO `<app-sp>`;
+GRANT USE SCHEMA, SELECT ON SCHEMA <gold_catalog>.<gold_schema> TO `<app-sp>`;
+
 -- + USE CATALOG / USE SCHEMA on any user catalog you want the Tables page to inspect in detail.
 ```
 
@@ -557,6 +563,7 @@ Use the same target you originally deployed (`-t customer` or `-t customer-delta
    |---|---|
    | `FINOPS_ENV_TIERS` | How workspace names map to environments. The built-in words already cover Dev (`dev`, `develop`, `development`, `dv`), Test (`tst`, `test`, `testing`, `qa`, `uat`, `sit`, `fat`, `sat`), Pre-prod (`ppd`, `preprod`, `stg`, `stage`, `staging`, `perf`, `prf`), Sandbox (`sbx`, `sandbox`, `lab`, `poc`, `playground`), Non-prod (`nonprod`, `nonprd`, `npd`) and Prod (`prd`, `prod`, `production`, `live`), in any position and with numbered variants such as `DE2` or `TS2`. |
    | `FINOPS_WORKSPACE_GROUPS` | Roll workspaces up into broader platforms by name prefix, e.g. `"DATA-EDP-:EDP Core;FORE-:Forecasting"`. |
+   | `FINOPS_COST_TAG_KEYS` | Break spend down by your own compute tags, e.g. `"CostCentre,Project"` (max 6, case-sensitive). Adds a **Cost by custom tag** section on Overview (spend per tag value, plus "(not tagged)") and a `tag_<key>` dimension Ask Genie can answer from. After setting it, redeploy, run gold-sync once, then admin-sync once. |
    | `FINOPS_PLATFORM_STRIP_WORDS` | Technology / region words dropped from the automatic platform name. Default `adb,dbw,databricks,aue,ase,aueast,ausoutheast,ause`; `"-"` keeps every word. |
    | `FINOPS_ENV_NONPROD_PATTERN` | An extra regex for names that are non-production but carry no environment word. |
    | `FINOPS_EFFECTIVE_DISCOUNT` | Your blended Databricks discount (e.g. `"0.30"`). Every $ figure in the app then shows effective cost (list less the discount) instead of list price, and each page says which it shows. |
@@ -605,6 +612,8 @@ Use the same target you originally deployed (`-t customer` or `-t customer-delta
 | A tab keeps showing an old error after you fixed a grant | Older versions cached the error (in memory for an hour, and in the nightly snapshot until the next run). Current versions retry within a minute and never snapshot an error; on an older version, re-run `estate-command-center-gold-sync` and restart the app. |
 | AI $ doesn't list some people who use AI | Genie (Spaces and Genie Code) is on the **Genie $** tab, and the Databricks Assistant isn't metered. For model-serving / Foundation Model API callers, grant `system.serving` (step ④) so **Who is calling** can read `endpoint_usage`. The window is month to date. |
 | **Tables** shows far fewer tables than you have | Two causes. (1) `system.information_schema.tables` only lists tables the app's service principal can see — grant `BROWSE` per catalog (see "widen the Access page" in step ④; BROWSE shows metadata, not data). (2) Older versions read at most 200 tables; current versions read up to 25,000 (`FINOPS_TABLES_LIMIT`) and show the top 500 with **Load all**. Re-run `estate-command-center-gold-sync` after upgrading. Sizes come from the nightly census, which only covers tables the job's SP can `DESCRIBE DETAIL`. |
+| Ask Genie says *"Genie couldn't answer that just now"* | The app SP can't read the gold schema the Genie metric views live in. Run the gold-schema grant in step ④ (`USE CATALOG` + `USE SCHEMA, SELECT`). The app log now prints Genie's own error after `Genie message status: FAILED`. |
+| Ask Genie says *"no tables are available"* | The Genie Space lost its metric views. Fixed in this version (provisioning no longer pushes an empty table list). On an older version, re-run `estate-command-center-admin-sync` once. |
 | The **platform × environment** grid is missing, shows an explanation, or puts workspaces in the wrong environment | The app reads platform and environment from the workspace name unless told otherwise. Add `platform` and `environment` columns to your workspace mapping table (see [`reference/mapping_tables_setup.sql`](../reference/mapping_tables_setup.sql)) for workspaces whose names don't follow the convention, or set `FINOPS_WORKSPACE_GROUPS` / `FINOPS_ENV_TIERS` in `app.yaml`. Mapping-table values always win. |
 | Can't find the cost of a pipeline / materialized view | Use the **Pipelines** tab — MV/ST refreshes are billed with a pipeline id (often under the SQL product), so they're not on Jobs or Query Advisor. |
 | No **BU** facet / no **Team** column | Those are optional (step ⑥). Create the mapping tables from [`reference/mapping_tables_setup.sql`](../reference/mapping_tables_setup.sql), set `workspace_bu_table` / `user_team_table`, grant the app SP `SELECT`, and redeploy. |

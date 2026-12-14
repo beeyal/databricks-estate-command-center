@@ -18,6 +18,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import os
+import re
+
 from data import grouping, workload
 
 _SQL = """
@@ -68,6 +71,75 @@ def _shares(rows: list[dict[str, Any]] | None, classify) -> dict[str, float]:
     return {k: v / tot for k, v in acc.items()} if tot > 0 else {}
 
 
+# ── Cost by custom tag ──────────────────────────────────────────────────────
+# FINOPS_COST_TAG_KEYS = comma-separated custom-tag KEYS (exactly as set on your
+# clusters / jobs / warehouses / budget policies), e.g. "CostCentre,Project".
+# Each key becomes one "By tag" lens: trailing-30-day spend per tag VALUE, with
+# spend that doesn't carry the key shown as "(not tagged)". Blank ⇒ no tag lenses.
+# Keys are case-sensitive (billing keeps the case you tagged with).
+_TAG_KEY_RE = re.compile(r"^[A-Za-z0-9_.:/@+=\- ]{1,128}$")
+_TAG_TOP_N = 8
+NOT_TAGGED = "(not tagged)"
+
+
+def cost_tag_keys() -> list[str]:
+    raw = os.environ.get("FINOPS_COST_TAG_KEYS", "") or ""
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    return [k for k in keys if _TAG_KEY_RE.match(k)][:6]
+
+
+def _tag_sql(keys: list[str]) -> str:
+    arr = ", ".join("'" + k.replace("'", "''") + "'" for k in keys)
+    return f"""
+SELECT t.k AS tag_key,
+       COALESCE(NULLIF(element_at(u.custom_tags, t.k), ''), '{NOT_TAGGED}') AS tag_value,
+       SUM(u.usage_quantity * lp.pricing.effective_list.default) AS usd
+FROM system.billing.usage u
+LEFT JOIN system.billing.list_prices lp
+  ON u.cloud = lp.cloud AND u.sku_name = lp.sku_name
+ AND u.usage_start_time >= lp.price_start_time
+ AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)
+LATERAL VIEW explode(array({arr})) t AS k
+WHERE u.usage_date >= dateadd(day, -30, current_date())
+GROUP BY 1, 2
+"""
+
+
+def tag_lenses_live(warehouse_id: str) -> list[dict[str, Any]]:
+    """One lens per configured tag key. Each reconciles to the same 30-day total
+    as the other lenses (untagged spend is its own bucket, never dropped)."""
+    keys = cost_tag_keys()
+    if not keys:
+        return []
+    from data import live
+
+    rows = live._run(warehouse_id, _tag_sql(keys), "system.billing.usage (cost by tag)")
+    per: dict[str, dict[str, float]] = {k: {} for k in keys}
+    for r in rows:
+        k = str(r.get("tag_key") or "")
+        usd = live._f(r.get("usd"))
+        if k in per and usd > 0:
+            v = str(r.get("tag_value") or NOT_TAGGED)
+            per[k][v] = per[k].get(v, 0.0) + usd
+    out = []
+    for k in keys:
+        spend = per[k]
+        total = sum(spend.values())
+        untagged = spend.pop(NOT_TAGGED, 0.0)
+        ranked = sorted(spend.items(), key=lambda kv: -kv[1])
+        buckets = _bucket_list(dict(ranked[:_TAG_TOP_N]), total)
+        rest = sum(v for _, v in ranked[_TAG_TOP_N:])
+        if rest > 0:   # long tail rolls up, listed after the named values
+            buckets.append({"key": f"Other ({len(ranked) - _TAG_TOP_N} values)",
+                            "spend_usd_month": round(rest), "pct": round(rest / total, 3) if total else 0.0})
+        if untagged > 0:
+            buckets.append({"key": NOT_TAGGED, "spend_usd_month": round(untagged),
+                            "pct": round(untagged / total, 3) if total else 0.0})
+        out.append({"tag_key": k, "tagged_pct": round(1 - untagged / total, 3) if total else 0.0,
+                    "distinct_values": len(ranked), "buckets": buckets})
+    return out
+
+
 def lenses_live(warehouse_id: str, jobs_rows: list[dict[str, Any]] | None = None,
                 pipeline_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     from data import live
@@ -115,8 +187,17 @@ def lenses_live(warehouse_id: str, jobs_rows: list[dict[str, Any]] | None = None
         for k, f in split.items():
             by_workload[k] = by_workload.get(k, 0.0) + usd * f
 
+    try:
+        by_tag = tag_lenses_live(warehouse_id)
+        tag_error = ""
+    except Exception as e:  # noqa: BLE001 — a bad tag read must not sink the other lenses
+        by_tag, tag_error = [], str(getattr(e, "detail", e))[:200]
+
     return {
         "window": "trailing 30 days",
+        "by_tag": by_tag,
+        "tag_keys": cost_tag_keys(),
+        "tag_error": tag_error,
         "total_usd": round(total),
         "by_workload": _bucket_list(by_workload, total, workload.WORKLOADS),
         "by_compute_type": _bucket_list(by_compute, total, ["Classic", "Serverless"]),

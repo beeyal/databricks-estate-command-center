@@ -282,12 +282,21 @@ export interface LensBucket {
   spend_usd_month: number;
   pct: number;
 }
+export interface TagLens {
+  tag_key: string;
+  tagged_pct: number;
+  distinct_values: number;
+  buckets: LensBucket[];
+}
 export interface OverviewLenses {
   by_workload: LensBucket[];
   by_compute_type: LensBucket[];
   by_environment: LensBucket[];
   by_env_tier?: LensBucket[];
   by_group: LensBucket[];
+  by_tag?: TagLens[];
+  tag_keys?: string[];
+  tag_error?: string;
   groups_configured?: boolean;
   workload_basis?: string;
   window?: string;
