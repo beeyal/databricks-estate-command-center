@@ -54,27 +54,6 @@ function LensCard({
         <span>Total</span>
         <span className="tabular-nums">{fmtMoney(total, cur, { compact: true })}/mo</span>
       </div>
-      {lenses.by_tag && lenses.by_tag.length > 0 && (
-        <>
-          <div className="flex items-baseline gap-2 mt-5 mb-2">
-            <h3 className="text-sm font-semibold">Cost by custom tag</h3>
-            <InfoTip text={`Trailing-30-day spend per value of your own compute tags (FINOPS_COST_TAG_KEYS: ${(lenses.tag_keys || []).join(", ")}), read from custom_tags in system.billing.usage. Spend without the tag is shown as "(not tagged)", so each card reconciles to the same total.`} />
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {lenses.by_tag.map((t) => (
-              <LensCard
-                key={t.tag_key}
-                title={`By ${t.tag_key} (${fmtPct(t.tagged_pct)} tagged)`}
-                info={`Spend grouped by the value of the '${t.tag_key}' tag. ${t.distinct_values} distinct values; the top 8 are shown, the rest roll into "Other". Tag keys are case-sensitive.`}
-                buckets={t.buckets}
-              />
-            ))}
-          </div>
-        </>
-      )}
-      {lenses.tag_error && (
-        <p className="mt-3 text-xs text-warning">Cost by tag couldn't be read: {lenses.tag_error}</p>
-      )}
     </div>
   );
 }
